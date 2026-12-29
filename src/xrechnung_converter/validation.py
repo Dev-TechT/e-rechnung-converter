@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
+from typing import TypedDict
 import xml.etree.ElementTree as ET
 
+
+class NormalizedKoSITReport(TypedDict):
+    validator_version: str | None
+    scenarios_path: str
+    artifact_hash: dict[str, str] | None
+    assessment: str | None
+    report_path: str
+    errors: list[str]
+    warnings: list[str]
 
 
 @dataclass
@@ -14,6 +26,7 @@ class ValidationReport:
     warnings: list[str]
     engine: str = "basic"
     report_path: str | None = None
+    normalized_report: NormalizedKoSITReport | None = None
 
 
 NS = {
@@ -108,6 +121,10 @@ def parse_kosit_report(report_path: Path) -> tuple[list[str], list[str]]:
     except ET.ParseError as exc:
         return [f"Could not parse KoSIT report {report_path}: {exc}"], []
 
+    return _kosit_findings(root)
+
+
+def _kosit_findings(root: ET.Element) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     error_names = {"failed-assert", "error", "fatal", "failedassert"}
@@ -135,12 +152,38 @@ def parse_kosit_report(report_path: Path) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
-def _latest_report_file(output_dir: Path) -> Path | None:
-    candidates = [path for path in output_dir.rglob("*") if path.is_file()]
-    if not candidates:
+def _report_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
         return None
-    xml_reports = [path for path in candidates if path.suffix.lower() == ".xml"]
-    return max(xml_reports or candidates, key=lambda p: p.stat().st_mtime)
+    return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _normalize_kosit_report(path: Path, scenarios: Path) -> NormalizedKoSITReport:
+    root = ET.parse(path).getroot()
+    ns = {"r": "http://www.xoev.de/de/validator/varl/1"}
+    engine = (root.findtext("r:engine/r:name", namespaces=ns) or "").strip()
+    prefix = "KoSIT Validator "
+    digest = root.find("r:documentIdentification/r:documentHash", ns)
+    algorithm = value = None
+    if digest is not None:
+        algorithm = digest.findtext("r:hashAlgorithm", namespaces=ns)
+        value = digest.findtext("r:hashValue", namespaces=ns)
+    assessment = next(
+        (name for name in ("reject", "accept") if root.find(f"r:assessment/r:{name}", ns) is not None),
+        None,
+    )
+    errors, warnings = _kosit_findings(root)
+    return {
+        "validator_version": engine[len(prefix):] if engine.startswith(prefix) else None,
+        "scenarios_path": str(scenarios),
+        "artifact_hash": {"algorithm": algorithm, "value": value} if algorithm and value else None,
+        "assessment": assessment,
+        "report_path": str(path),
+        "errors": errors,
+        "warnings": warnings,
+    }
 
 
 def run_kosit_validator(xml_path: Path, validator_jar: Path, scenarios_xml: Path, output_dir: Path) -> ValidationReport:
@@ -150,7 +193,8 @@ def run_kosit_validator(xml_path: Path, validator_jar: Path, scenarios_xml: Path
         return ValidationReport(False, [f"KoSIT scenarios.xml not found: {scenarios_xml}"], [], engine="kosit")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    before = {path.resolve() for path in output_dir.rglob("*") if path.is_file()}
+    report_path = output_dir / f"{xml_path.stem}-report.xml"
+    before = _report_stamp(report_path)
     cmd = [
         "java",
         "-jar",
@@ -162,28 +206,38 @@ def run_kosit_validator(xml_path: Path, validator_jar: Path, scenarios_xml: Path
         str(xml_path),
     ]
     proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
-    report_files = [path for path in output_dir.rglob("*") if path.is_file() and path.resolve() not in before]
-    report_path = max(report_files, key=lambda p: p.stat().st_mtime) if report_files else _latest_report_file(output_dir)
+    after = _report_stamp(report_path)
+    process_error = proc.stderr.strip() or proc.stdout.strip() or f"KoSIT exited {proc.returncode}"
+    if after is None or after == before:
+        errors = ["KoSIT did not produce a new report for this artifact."]
+        if proc.returncode:
+            errors.append(process_error)
+        return ValidationReport(False, errors, [], engine="kosit")
+    try:
+        normalized = _normalize_kosit_report(report_path, scenarios_xml)
+    except (OSError, ET.ParseError) as exc:
+        return ValidationReport(False, [f"Could not read KoSIT report: {exc}"], [],
+                                engine="kosit", report_path=str(report_path))
 
-    report_errors: list[str] = []
-    report_warnings: list[str] = []
-    if report_path and report_path.suffix.lower() == ".xml":
-        report_errors, report_warnings = parse_kosit_report(report_path)
+    digest = normalized["artifact_hash"]
+    if digest and digest["algorithm"] == "SHA-256":
+        with xml_path.open("rb") as source:
+            actual = base64.b64encode(hashlib.file_digest(source, "sha256").digest()).decode("ascii")
+        if digest["value"] != actual:
+            return ValidationReport(False, ["KoSIT report hash does not match the input XML."], [],
+                                    engine="kosit", report_path=str(report_path))
 
-    if proc.returncode == 0:
-        errors: list[str] = []
+    assessment = normalized["assessment"]
+    ok = proc.returncode == 0 and assessment == "accept"
+    if proc.returncode:
+        fallback = process_error
+    elif assessment == "reject":
+        fallback = "KoSIT rejected this artifact."
     else:
-        process_error = proc.stderr.strip() or proc.stdout.strip() or f"KoSIT exited {proc.returncode}"
-        errors = report_errors or [process_error]
-
-    warnings = report_warnings
-    if proc.returncode != 0:
-        warnings = [*warnings, "Official KoSIT validation failed; inspect generated report."]
-
-    return ValidationReport(
-        ok=proc.returncode == 0,
-        errors=errors,
-        warnings=warnings,
-        engine="kosit",
-        report_path=str(report_path) if report_path else None,
-    )
+        fallback = "No acceptance decision found in the KoSIT report."
+    errors = [] if ok else normalized["errors"] or [fallback]
+    warnings = list(normalized["warnings"])
+    if not ok:
+        warnings.append("Official KoSIT validation failed; inspect generated report.")
+    return ValidationReport(ok, errors, warnings, engine="kosit", report_path=str(report_path),
+                            normalized_report=normalized)
