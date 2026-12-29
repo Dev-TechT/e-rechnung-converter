@@ -122,6 +122,7 @@ def convert(args: argparse.Namespace) -> int:
             "errors": ["--kosit-validator and --kosit-scenarios must be provided together."],
             "warnings": [],
             "report_path": None,
+            "normalized_report": None,
         }, ensure_ascii=False, indent=2))
         return 2
 
@@ -155,6 +156,7 @@ def convert(args: argparse.Namespace) -> int:
         "errors": report.errors,
         "warnings": report.warnings,
         "report_path": report.report_path,
+        **({"normalized_report": report.normalized_report} if report.engine == "kosit" else {}),
     }, ensure_ascii=False, indent=2))
     return 0 if report.ok else 2
 

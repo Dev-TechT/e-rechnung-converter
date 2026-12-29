@@ -79,7 +79,9 @@ xrechnung-converter examples/minimal-invoice.json -o out/minimal-invoice.xml \
   --report-dir reports/validation
 ```
 
-Der CLI-JSON-Output enthält `ok`, `engine`, `report_path`, `errors` und `warnings`. `ok: true` bedeutet: der KoSIT-Prozess hat für dieses konkrete XML erfolgreich beendet; den erzeugten Prüfbericht trotzdem mitliefern/archivieren.
+Bei KoSIT enthält der CLI-JSON-Output zusätzlich zu den bisherigen Feldern ein `normalized_report`-Objekt: Validatorversion, Pfad der Szenariodatei, Dokumenthash, Annahme-/Ablehnungsempfehlung, Fehler, Warnungen und Pfad zum Rohbericht. Der Hashwert bleibt wie im VARL-Bericht Base64-kodiert; die CLI vergleicht einen gemeldeten SHA-256-Wert mit den Bytes der erzeugten XML. Fehlende Metadaten sind `null`, nicht geschätzt. Ohne lesbaren aktuellen Bericht oder bei abweichendem SHA-256-Wert ist `normalized_report` selbst `null` und die CLI meldet keinen Erfolg.
+
+`ok: true` setzt einen erfolgreichen Prozess und die ausdrückliche Annahmeempfehlung (`accept`) des VARL-Berichts voraus und gilt nur für dieses XML und diesen Validatorlauf mit der angegebenen Konfiguration. Den unveränderten KoSIT-Prüfbericht zusammen mit dem XML archivieren; die JSON-Zusammenfassung ersetzt ihn nicht.
 
 ## Tests
 
